@@ -73,23 +73,23 @@ def batch_flip_lr(inputs):
     return torch.where(flip_mask, inputs.flip(-1), inputs)
 
 def batch_crop(images, crop_size):
-    r = (images.size(-1) - crop_size)//2
-    shifts = torch.randint(-r, r+1, size=(len(images), 2), device=images.device)
-    images_out = torch.empty((len(images), 3, crop_size, crop_size), device=images.device, dtype=images.dtype)
-    # The two cropping methods in this if-else produce equivalent results, but the second is faster for r > 2.
-    if r <= 2:
-        for sy in range(-r, r+1):
-            for sx in range(-r, r+1):
-                mask = (shifts[:, 0] == sy) & (shifts[:, 1] == sx)
-                images_out[mask] = images[mask, :, r+sy:r+sy+crop_size, r+sx:r+sx+crop_size]
-    else:
-        images_tmp = torch.empty((len(images), 3, crop_size, crop_size+2*r), device=images.device, dtype=images.dtype)
-        for s in range(-r, r+1):
-            mask = (shifts[:, 0] == s)
-            images_tmp[mask] = images[mask, :, r+s:r+s+crop_size, :]
-        for s in range(-r, r+1):
-            mask = (shifts[:, 1] == s)
-            images_out[mask] = images_tmp[mask, :, :, r+s:r+s+crop_size]
+    n, c, h, w = images.shape
+    r = (w - crop_size) // 2
+    shifts = torch.randint(-r, r+1, size=(n, 2), device=images.device)
+    # Compute start indices for each image (shifts are in range [-r, r], so start = r + shift)
+    row_start = (r + shifts[:, 0]).view(n, 1, 1, 1)
+    col_start = (r + shifts[:, 1]).view(n, 1, 1, 1)
+    # Create index grids for rows and columns
+    row_indices = row_start + torch.arange(crop_size, device=images.device).view(1, 1, crop_size, 1)
+    col_indices = col_start + torch.arange(crop_size, device=images.device).view(1, 1, 1, crop_size)
+    # For gather along dim=2 (height), we need indices of shape (n, c, crop_size, w)
+    row_indices_for_gather = row_indices.expand(n, c, crop_size, w)
+    # Gather rows first
+    images_row_gathered = torch.gather(images, 2, row_indices_for_gather)
+    # For gather along dim=3 (width), we need indices of shape (n, c, crop_size, crop_size)
+    col_indices_for_gather = col_indices.expand(n, c, crop_size, crop_size)
+    # Gather columns
+    images_out = torch.gather(images_row_gathered, 3, col_indices_for_gather)
     return images_out
 
 def make_random_square_masks(inputs, size):
@@ -229,9 +229,15 @@ class InfiniteCifarLoader:
             extra_images = images1[extra_indices]
             extra_labels = labels0[extra_indices]
             current_pointer += remaining_size
-            batch_indices = torch.cat([batch_indices, extra_indices])
-            batch_images = torch.cat([batch_images, extra_images])
-            batch_labels = torch.cat([batch_labels, extra_labels])
+            # Fast path: avoid torch.cat when batch is empty (common case when batch_size divides num_examples)
+            if len(batch_images) == 0:
+                batch_indices = extra_indices
+                batch_images = extra_images
+                batch_labels = extra_labels
+            else:
+                batch_indices = torch.cat([batch_indices, extra_indices])
+                batch_images = torch.cat([batch_images, extra_images])
+                batch_labels = torch.cat([batch_labels, extra_labels])
 
             # If we have a full batch ready then yield it and reset.
             if len(batch_images) == batch_size:
@@ -507,8 +513,11 @@ def train_proxy(hyp, model, data_seed):
         if current_steps % 4 == 0:
             outputs = model(inputs)
             loss1 = loss_fn(outputs, labels)
-            mask = torch.zeros(len(inputs)).cuda().bool()
-            mask[loss1.argsort()[-hyp['opt']['batch_size_masked']:]] = True
+            # Use topk instead of argsort for selecting top-k highest loss examples (faster than full sort)
+            k = hyp['opt']['batch_size_masked']
+            _, top_indices = loss1.topk(k)
+            mask = torch.zeros(len(inputs), device=inputs.device, dtype=torch.bool)
+            mask[top_indices] = True
             masks.append(mask)
             loss = (loss1 * mask.float()).sum()
             optimizer.zero_grad(set_to_none=True)
@@ -518,8 +527,11 @@ def train_proxy(hyp, model, data_seed):
             with torch.no_grad():
                 outputs = model(inputs)
                 loss1 = loss_fn(outputs, labels)
-                mask = torch.zeros(len(inputs)).cuda().bool()
-                mask[loss1.argsort()[-hyp['opt']['batch_size_masked']:]] = True
+                # Use topk instead of argsort for selecting top-k highest loss examples (faster than full sort)
+                k = hyp['opt']['batch_size_masked']
+                _, top_indices = loss1.topk(k)
+                mask = torch.zeros(len(inputs), device=inputs.device, dtype=torch.bool)
+                mask[top_indices] = True
                 masks.append(mask)
 
         scheduler.step()
